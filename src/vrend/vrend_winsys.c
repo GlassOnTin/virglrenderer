@@ -29,6 +29,10 @@
 #include "vrend_winsys_glx.h"
 #endif
 
+#ifdef __ANDROID__
+#include <EGL/egl.h>
+#endif
+
 #include <stddef.h>
 
 enum {
@@ -75,6 +79,14 @@ int vrend_winsys_init(uint32_t flags, int preferred_fd)
          return -1;
       }
 
+      use_context = CONTEXT_EGL;
+#elif defined(__ANDROID__)
+      /* Android: EGL without GBM (surfaceless contexts, no DRM) */
+      (void)preferred_fd;
+      egl = virgl_egl_init(EGL_DEFAULT_DISPLAY, flags & VIRGL_RENDERER_USE_SURFACELESS,
+                           flags & VIRGL_RENDERER_USE_GLES);
+      if (!egl)
+         return -1;
       use_context = CONTEXT_EGL;
 #else
       (void)preferred_fd;

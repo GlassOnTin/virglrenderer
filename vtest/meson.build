@@ -66,11 +66,22 @@ virgl_test_server_sources = [
    'vtest_main.c',
 ]
 
+vtest_server_deps = [libvirglrenderer_dep, gallium_dep]
+
+# On Android, force-link EGL/GLES2 by referencing their symbols.
+# Epoxy uses dlopen() for EGL, but Android's linker namespace
+# restricts dlopen visibility. Direct symbol references ensure
+# libEGL.so and libGLESv2.so appear in the NEEDED list.
+if host_machine.system() == 'android'
+   virgl_test_server_sources += ['android_egl_force.c']
+   vtest_server_deps += declare_dependency(link_args: ['-lEGL', '-lGLESv2', '-llog'])
+endif
+
 virgl_test_server = executable(
    'virgl_test_server',
    virgl_test_server_sources,
    link_with: [libvtest],
-   dependencies : [libvirglrenderer_dep, gallium_dep],
+   dependencies : vtest_server_deps,
    install : true
 )
 
