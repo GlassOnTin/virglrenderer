@@ -24,7 +24,10 @@
  * Android defines __linux__, so DETECT_OS_LINUX and DETECT_OS_UNIX will
  * also be defined.
  */
-#if defined(__ANDROID__)
+/* Android NDK builds: treat as Linux to avoid AOSP-internal headers
+ * (log/log.h, cutils/properties.h) that aren't in the NDK.
+ * The virglrenderer EGL path works fine with Linux code paths. */
+#if defined(__ANDROID__) && !defined(VIRGL_ANDROID_AS_LINUX)
 #define DETECT_OS_ANDROID 1
 #endif
 

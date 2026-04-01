@@ -297,6 +297,12 @@ if with_egl
    if cc.has_header('epoxy/egl.h', dependencies: epoxy_dep) and epoxy_dep.get_variable(pkgconfig: 'epoxy_has_egl') == '1'
       if with_host_windows or with_host_darwin
          have_egl = true
+      elif host_machine.system() == 'android'
+         # Android: EGL surfaceless without GBM (Android uses AHardwareBuffer, not GBM).
+         # Override DETECT_OS_ANDROID so Mesa util code takes the Linux path
+         # (avoids AOSP-internal headers like log/log.h and cutils/properties.h).
+         have_egl = cc.has_header('sys/mman.h')
+         add_project_arguments('-DVIRGL_ANDROID_AS_LINUX', language: 'c')
       else
          if libdrm_dep.found()
             gbm_dep = dependency('gbm', version: '>= 18.0.0', required: require_egl)
