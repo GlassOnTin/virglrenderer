@@ -324,12 +324,19 @@ vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy
          vkr_log("vkDeviceWaitIdle(%p) failed(%d)", dev, (int32_t)result);
    }
 
-   mtx_destroy(&dev->object_mutex);
-
    if (!list_is_empty(&dev->objects)) {
       list_for_each_entry_safe (struct vkr_object, obj, &dev->objects, track_head)
          vkr_device_object_destroy(ctx, dev, obj);
    }
+
+   /* Destroy object_mutex only after the object cleanup above: that loop calls
+    * vkr_device_object_destroy() -> vkr_device_remove_object(), which locks object_mutex.
+    * Destroying it first makes a device torn down with live objects (a guest that exits
+    * without destroying all its Vulkan objects) lock a destroyed mutex -- undefined
+    * behaviour, silently tolerated by glibc but aborted by a checked/FORTIFY pthread
+    * implementation (e.g. Android bionic: "pthread_mutex_lock called on a destroyed
+    * mutex"). */
+   mtx_destroy(&dev->object_mutex);
 
    list_for_each_entry_safe (struct vkr_queue, queue, &dev->queues, base.track_head)
       vkr_queue_destroy(ctx, queue);
