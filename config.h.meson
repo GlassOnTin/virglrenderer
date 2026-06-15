@@ -34,6 +34,7 @@
 #mesondefine HAVE_EPOXY_GLX_H
 #mesondefine CHECK_GL_ERRORS
 #mesondefine ENABLE_GBM_ALLOCATION
+#mesondefine ENABLE_AHB_ALLOCATION
 #mesondefine ENABLE_VENUS
 #mesondefine ENABLE_VULKAN_DLOAD
 #mesondefine ENABLE_VULKAN_PRELOAD

@@ -67,7 +67,23 @@ proxy_server_fork(struct proxy_server *srv)
       snprintf(fd_str, sizeof(fd_str), "%d", remote_fd);
 
       /* for devenv without installing server */
-      char *const server_path = getenv("RENDER_SERVER_EXEC_PATH");
+      char *server_path = getenv("RENDER_SERVER_EXEC_PATH");
+
+      /* Haven: locate the render server next to this binary (the app's
+       * nativeLibraryDir) when no explicit path is set. */
+      static char self_path[4096];
+      if (!server_path) {
+         ssize_t n = readlink("/proc/self/exe", self_path, sizeof(self_path) - 32);
+         if (n > 0) {
+            self_path[n] = '\0';
+            char *slash = strrchr(self_path, '/');
+            if (slash) {
+               strcpy(slash + 1, "libvirgl_render_server.so");
+               server_path = self_path;
+            }
+         }
+      }
+
       char *const argv[] = {
          server_path ? server_path : RENDER_SERVER_EXEC_PATH,
          "--socket-fd",

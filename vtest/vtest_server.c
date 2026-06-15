@@ -298,6 +298,10 @@ static void vtest_server_parse_args(int argc, char **argv)
       server.ctx_flags = VIRGL_RENDERER_NO_VIRGL;
    }
 
+#ifdef ENABLE_VENUS
+   /* Haven: default venus on (the JNI launcher doesn't pass --venus). */
+   server.venus = true;
+#endif
    if (server.venus) {
       server.ctx_flags |= VIRGL_RENDERER_VENUS;
       server.ctx_flags |= VIRGL_RENDERER_RENDER_SERVER;

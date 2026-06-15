@@ -214,6 +214,94 @@ vkr_gbm_get_fd_info_from_allocation_info(struct vkr_physical_device *physical_de
    return VK_SUCCESS;
 }
 
+#elif defined(ENABLE_AHB_ALLOCATION)
+
+/* Haven: Android substitute for the gbm allocation path. Android's gralloc
+ * (AHardwareBuffer) allocates dma-buf-backed buffers with no DRM render node —
+ * exactly the missing piece in proot, where /dev/dri is unavailable. The dma-buf
+ * fd is imported by the host Mali Vulkan via VK_EXT_external_memory_dma_buf
+ * (advertised; verified in Phase 0). The opaque void* "gbm_bo" holds the
+ * AHardwareBuffer so the existing call sites and cleanup work unchanged. */
+#include <android/hardware_buffer.h>
+#include <unistd.h>
+
+/* native_handle_t isn't in the public NDK headers but
+ * AHardwareBuffer_getNativeHandle returns it; the layout is stable ABI. The
+ * first numFds entries in data[] are fds; for a BLOB buffer data[0] is the
+ * backing dma-buf. (Mirrors wayland-android/ahb_allocator.c.) */
+typedef struct vkr_native_handle {
+   int version;
+   int numFds;
+   int numInts;
+   int data[]; /* flexible array member: numFds fds then numInts ints */
+} vkr_native_handle_t;
+
+extern const vkr_native_handle_t *AHardwareBuffer_getNativeHandle(
+   const AHardwareBuffer *buffer);
+
+/* Return a fresh (dup'd) dma-buf fd. The AHB owns its native-handle fd, and
+ * callers (Vulkan import, virgl blob export) consume the fd they're given, so we
+ * always dup — matching gbm_bo_get_fd's "new fd per call" ownership. */
+static int
+vkr_gbm_bo_get_fd(void *ahb)
+{
+   const vkr_native_handle_t *h =
+      AHardwareBuffer_getNativeHandle((AHardwareBuffer *)ahb);
+   if (!h || h->numFds < 1)
+      return -1;
+   return dup(h->data[0]);
+}
+
+static void
+vkr_gbm_bo_destroy(void *ahb)
+{
+   AHardwareBuffer_release((AHardwareBuffer *)ahb);
+}
+
+static VkResult
+vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *physical_dev,
+                                         const VkMemoryAllocateInfo *alloc_info,
+                                         void **out_gbm_bo,
+                                         VkImportMemoryFdInfoKHR *out_fd_info)
+{
+   /* AHardwareBuffer BLOB width is a uint32_t byte count. */
+   if (alloc_info->allocationSize > UINT32_MAX)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   const uint32_t alloc_size = align(alloc_info->allocationSize, getpagesize());
+
+   const AHardwareBuffer_Desc desc = {
+      .width = alloc_size,
+      .height = 1,
+      .layers = 1,
+      .format = AHARDWAREBUFFER_FORMAT_BLOB,
+      .usage = AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER |
+               AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+               AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+   };
+
+   AHardwareBuffer *ahb = NULL;
+   if (AHardwareBuffer_allocate(&desc, &ahb) != 0 || !ahb) {
+      vkr_log("AHardwareBuffer_allocate failed (size %u)", alloc_size);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   const int fd = vkr_gbm_bo_get_fd(ahb);
+   if (fd < 0) {
+      AHardwareBuffer_release(ahb);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
+   *out_gbm_bo = (void *)ahb;
+   *out_fd_info = (VkImportMemoryFdInfoKHR){
+      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+      .pNext = alloc_info->pNext,
+      .fd = fd,
+      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   };
+   return VK_SUCCESS;
+}
+
 #else
 
 static inline int

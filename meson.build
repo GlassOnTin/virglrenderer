@@ -377,6 +377,18 @@ if with_venus
       )
    endif
 
+   if host_machine.system() == 'android'
+      # Haven: AHardwareBuffer-backed venus memory allocator (gralloc dma-buf,
+      # no DRM render node) — the Android substitute for the gbm path. The
+      # AHardwareBuffer_* symbols live in libnativewindow/libandroid.
+      venus_dep += [
+         cc.find_library('nativewindow'),
+         cc.find_library('android'),
+         cc.find_library('log'),
+      ]
+      conf_data.set('ENABLE_AHB_ALLOCATION', 1)
+   endif
+
    conf_data.set('ENABLE_VENUS', 1)
    conf_data.set('ENABLE_RENDER_SERVER', 1)
    conf_data.set('RENDER_SERVER_EXEC_PATH',
