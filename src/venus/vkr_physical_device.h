@@ -24,6 +24,13 @@ struct vkr_physical_device {
    bool KHR_external_memory_fd;
    bool EXT_external_memory_dma_buf;
 
+   /* Haven R8: host driver supports importing an AHardwareBuffer-backed 2D image
+    * (VK_ANDROID_external_memory_android_hardware_buffer). Not advertised to the
+    * guest — used host-side to back swapchain colour images with sampleable AHBs
+    * (+ VK_EXT_queue_family_foreign, its dependency). */
+   bool ANDROID_external_memory_ahb;
+   bool EXT_queue_family_foreign;
+
    bool KHR_external_fence_fd;
    bool KHR_external_semaphore_fd;
 

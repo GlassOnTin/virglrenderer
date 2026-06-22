@@ -8,6 +8,24 @@
 #include "vkr_image_gen.h"
 #include "vkr_physical_device.h"
 
+/* Haven R8: gate for the 2D-AHB swapchain path (opt-in, off by default so the
+ * shipped sw-WSI BLOB path is unchanged). The venus render server is JNI-forked
+ * by virgl_test_server with no externally-settable env, so accept either
+ * HVN_AHB_2D in the inherited env OR a sentinel file in the app cacheDir
+ * (`touch /tmp/hvn_ahb_2d` in the guest == app cacheDir). The path is a zero-copy
+ * perf experiment; embedded GL already presents via sw-WSI. */
+#if defined(__ANDROID__)
+#include <unistd.h>
+static inline bool
+hvn_ahb_2d_enabled(void)
+{
+   return getenv("HVN_AHB_2D") != NULL ||
+          access("/data/user/0/sh.haven.app/cache/hvn_ahb_2d", F_OK) == 0;
+}
+#else
+static inline bool hvn_ahb_2d_enabled(void) { return false; }
+#endif
+
 static void
 vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
                            struct vn_command_vkCreateImage *args)
@@ -31,7 +49,69 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
     * situation because the app does not consider the memory external.
     */
 
-   vkr_image_create_and_add(dispatch->data, args);
+   /* Haven R8 (RGBA-native): if this is a 2D RGBA colour-renderable image and
+    * the host supports AHB import, create it AHB-external so vkAllocateMemory can
+    * back it with a sampleable AHardwareBuffer (c1probe). Inject BEFORE the real
+    * vkCreateImage runs (inside create_and_add). Gated by the cacheDir sentinel,
+    * so the default sw-WSI (BLOB) path is unchanged. */
+   const VkImageCreateInfo *ci = args->pCreateInfo;
+   struct vkr_device *dev = vkr_device_from_handle(args->device);
+   /* AHB only has an R8G8B8A8 format. zink colour images are usually B8G8R8A8
+    * (device-confirmed) — back them with an R8G8B8A8 AHB but make the host image
+    * MUTABLE_FORMAT with both formats in its view-format list, so the guest's
+    * own (BGRA/sRGB) image views still work. The compositor R/B-swizzles on
+    * sample (Stage 4). RGBA guest images need no mutability. */
+   const VkFormat ahb_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+   const bool fmt_ok =
+      ci && (ci->format == VK_FORMAT_R8G8B8A8_UNORM ||
+             ci->format == VK_FORMAT_R8G8B8A8_SRGB ||
+             ci->format == VK_FORMAT_B8G8R8A8_UNORM ||
+             ci->format == VK_FORMAT_B8G8R8A8_SRGB);
+   const bool want_ahb =
+      hvn_ahb_2d_enabled() && dev && dev->physical_device &&
+      dev->physical_device->ANDROID_external_memory_ahb &&
+      dev->physical_device->EXT_queue_family_foreign && ci &&
+      ci->imageType == VK_IMAGE_TYPE_2D &&
+      (ci->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && fmt_ok;
+
+   VkExternalMemoryImageCreateInfo ext_ci;
+   VkImageFormatListCreateInfo fmt_list;
+   VkFormat view_formats[2];
+   const VkFormat guest_fmt = ci ? ci->format : VK_FORMAT_UNDEFINED;
+   if (want_ahb) {
+      view_formats[0] = ahb_fmt;
+      view_formats[1] = guest_fmt;
+      fmt_list = (VkImageFormatListCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+         .pNext = ci->pNext,
+         .viewFormatCount = (guest_fmt == ahb_fmt) ? 1u : 2u,
+         .pViewFormats = view_formats,
+      };
+      ext_ci = (VkExternalMemoryImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+         .pNext = &fmt_list,
+         .handleTypes =
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
+      };
+      VkImageCreateInfo *m = (VkImageCreateInfo *)ci;
+      m->pNext = &ext_ci;
+      m->format = ahb_fmt; /* must match the AHB; guest views use the list */
+      if (guest_fmt != ahb_fmt)
+         m->flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+   }
+
+   struct vkr_image *img = vkr_image_create_and_add(dispatch->data, args);
+
+   /* Remember the create-info (the bare struct vkr_object doesn't) so a later
+    * dedicated vkAllocateMemory can size + AHB-back this image. */
+   if (img && ci) {
+      img->image_type = ci->imageType;
+      img->format = guest_fmt; /* guest's original (ci->format is now ahb_fmt) */
+      img->extent = ci->extent;
+      img->usage = ci->usage;
+      img->tiling = ci->tiling;
+      img->wants_ahb = want_ahb;
+   }
 }
 
 static void

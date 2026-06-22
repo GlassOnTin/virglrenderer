@@ -129,10 +129,17 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
 
    /* append extensions for our own use */
    const char **exts = NULL;
+   /* Haven R8: enable AHB import host-side (both the extension and its
+    * VK_EXT_queue_family_foreign dependency must be present) so swapchain colour
+    * images can be backed by sampleable AHardwareBuffers. Not advertised to the
+    * guest; purely for vkr_device_memory's 2D-AHB path. */
+   const bool ahb_ok =
+      physical_dev->ANDROID_external_memory_ahb && physical_dev->EXT_queue_family_foreign;
    uint32_t ext_count = args->pCreateInfo->enabledExtensionCount;
    ext_count += physical_dev->KHR_external_memory_fd;
    ext_count += physical_dev->EXT_external_memory_dma_buf;
    ext_count += physical_dev->KHR_external_fence_fd;
+   ext_count += ahb_ok ? 2 : 0;
    if (ext_count > args->pCreateInfo->enabledExtensionCount) {
       exts = malloc(sizeof(*exts) * ext_count);
       if (!exts) {
@@ -149,6 +156,10 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
          exts[ext_count++] = "VK_EXT_external_memory_dma_buf";
       if (physical_dev->KHR_external_fence_fd)
          exts[ext_count++] = "VK_KHR_external_fence_fd";
+      if (ahb_ok) {
+         exts[ext_count++] = "VK_ANDROID_external_memory_android_hardware_buffer";
+         exts[ext_count++] = "VK_EXT_queue_family_foreign";
+      }
 
       ((VkDeviceCreateInfo *)args->pCreateInfo)->ppEnabledExtensionNames = exts;
       ((VkDeviceCreateInfo *)args->pCreateInfo)->enabledExtensionCount = ext_count;

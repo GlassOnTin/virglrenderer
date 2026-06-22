@@ -10,6 +10,16 @@
 
 struct vkr_image {
    struct vkr_object base;
+
+   /* Haven R8: tracked create-info so vkr_dispatch_vkAllocateMemory can decide
+    * whether a dedicated allocation backs a 2D colour-renderable image (→ emit a
+    * 2D-image AHB the in-process compositor can sample, c1probe) vs a 1D BLOB. */
+   VkImageType image_type;
+   VkFormat format;
+   VkExtent3D extent;
+   VkImageUsageFlags usage;
+   VkImageTiling tiling;
+   bool wants_ahb; /* created AHB-external → vkAllocateMemory imports a 2D AHB */
 };
 VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
 

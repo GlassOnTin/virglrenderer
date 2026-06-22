@@ -282,6 +282,11 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
          physical_dev->EXT_external_memory_dma_buf = true;
       else if (!strcmp(props->extensionName, "VK_KHR_external_fence_fd"))
          physical_dev->KHR_external_fence_fd = true;
+      else if (!strcmp(props->extensionName,
+                       "VK_ANDROID_external_memory_android_hardware_buffer"))
+         physical_dev->ANDROID_external_memory_ahb = true; /* Haven R8 */
+      else if (!strcmp(props->extensionName, "VK_EXT_queue_family_foreign"))
+         physical_dev->EXT_queue_family_foreign = true; /* Haven R8 (AHB dep) */
 
       const uint32_t spec_ver = vkr_extension_get_spec_version(props->extensionName);
       if (spec_ver) {

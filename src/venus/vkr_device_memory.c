@@ -10,6 +10,7 @@
 #include "venus-protocol/vn_protocol_renderer_transport.h"
 
 #include "vkr_device_memory_gen.h"
+#include "vkr_image.h"
 #include "vkr_physical_device.h"
 
 static bool
@@ -160,6 +161,7 @@ vkr_gbm_bo_destroy(void *gbm_bo)
 static VkResult
 vkr_gbm_get_fd_info_from_allocation_info(struct vkr_physical_device *physical_dev,
                                          const VkMemoryAllocateInfo *alloc_info,
+                                         UNUSED const struct vkr_image *ded_img,
                                          void **out_gbm_bo,
                                          VkImportMemoryFdInfoKHR *out_fd_info)
 {
@@ -239,6 +241,27 @@ typedef struct vkr_native_handle {
 extern const vkr_native_handle_t *AHardwareBuffer_getNativeHandle(
    const AHardwareBuffer *buffer);
 
+/* Haven R8: VK_ANDROID_external_memory_android_hardware_buffer structs live in
+ * vulkan_android.h, which venus does not vendor (only the sType enum values are
+ * in vulkan_core.h). Declare the two we use; ABI-stable. */
+typedef struct VkAndroidHardwareBufferPropertiesANDROID {
+   VkStructureType sType;
+   void *pNext;
+   VkDeviceSize allocationSize;
+   uint32_t memoryTypeBits;
+} VkAndroidHardwareBufferPropertiesANDROID;
+
+typedef struct VkImportAndroidHardwareBufferInfoANDROID {
+   VkStructureType sType;
+   const void *pNext;
+   struct AHardwareBuffer *buffer;
+} VkImportAndroidHardwareBufferInfoANDROID;
+
+typedef VkResult(VKAPI_PTR *PFN_vkGetAndroidHardwareBufferPropertiesANDROID)(
+   VkDevice device,
+   const struct AHardwareBuffer *buffer,
+   VkAndroidHardwareBufferPropertiesANDROID *pProperties);
+
 /* Return a fresh (dup'd) dma-buf fd. The AHB owns its native-handle fd, and
  * callers (Vulkan import, virgl blob export) consume the fd they're given, so we
  * always dup — matching gbm_bo_get_fd's "new fd per call" ownership. */
@@ -258,9 +281,77 @@ vkr_gbm_bo_destroy(void *ahb)
    AHardwareBuffer_release((AHardwareBuffer *)ahb);
 }
 
+/* Haven R8 (Stage 2b): AHB-native import of a 2D sampleable image, for a
+ * dedicated swapchain colour allocation the in-process compositor will sample
+ * (c1probe). The decision was made at vkCreateImage (ded_img->wants_ahb), which
+ * created the host image VkExternalMemoryImageCreateInfo{AHB}. Here we allocate a
+ * matching 2D R8G8B8A8 AHB and import it via VkImportAndroidHardwareBufferInfoANDROID
+ * — the plain dma_buf-fd import that works for linear BLOBs does NOT bind a tiled
+ * 2D image (Stage 2a: host vkAllocateMemory rejected it → CS error). The AHB
+ * still owns a dma_buf (data[0]), so guest resource-export is unchanged. */
+static VkResult
+vkr_ahb_import_2d_image(struct vkr_device *dev,
+                        const struct vkr_image *ded_img,
+                        VkMemoryAllocateInfo *alloc_info,
+                        void **out_gbm_bo,
+                        VkImportAndroidHardwareBufferInfoANDROID *out_import)
+{
+   PFN_vkGetAndroidHardwareBufferPropertiesANDROID get_props =
+      (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)
+         dev->physical_device->proc_table.GetDeviceProcAddr(
+            dev->base.handle.device, "vkGetAndroidHardwareBufferPropertiesANDROID");
+   if (!get_props) {
+      vkr_log("vkGetAndroidHardwareBufferPropertiesANDROID unavailable");
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   const AHardwareBuffer_Desc desc = {
+      .width = ded_img->extent.width,
+      .height = ded_img->extent.height,
+      .layers = 1,
+      .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+      .usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+               AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER,
+   };
+   AHardwareBuffer *ahb = NULL;
+   if (AHardwareBuffer_allocate(&desc, &ahb) != 0 || !ahb) {
+      vkr_log("2D AHB allocate failed (%ux%u)", desc.width, desc.height);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   VkAndroidHardwareBufferPropertiesANDROID props = {
+      .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
+   };
+   VkResult r = get_props(dev->base.handle.device, ahb, &props);
+   if (r != VK_SUCCESS || !props.memoryTypeBits) {
+      AHardwareBuffer_release(ahb);
+      vkr_log("AHB properties failed r=%d typeBits=0x%x", r, props.memoryTypeBits);
+      return r != VK_SUCCESS ? r : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   /* The AHB import dictates allocationSize + a compatible memory type. Keep the
+    * guest's chosen type if valid, else fall back to the lowest valid one. */
+   uint32_t idx = alloc_info->memoryTypeIndex;
+   if (!(props.memoryTypeBits & (1u << idx))) {
+      for (idx = 0; idx < 32 && !(props.memoryTypeBits & (1u << idx)); idx++)
+         ;
+   }
+   alloc_info->allocationSize = props.allocationSize;
+   alloc_info->memoryTypeIndex = idx;
+
+   *out_import = (VkImportAndroidHardwareBufferInfoANDROID){
+      .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
+      .pNext = NULL,
+      .buffer = ahb,
+   };
+   *out_gbm_bo = (void *)ahb;
+   return VK_SUCCESS;
+}
+
 static VkResult
 vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *physical_dev,
                                          const VkMemoryAllocateInfo *alloc_info,
+                                         UNUSED const struct vkr_image *ded_img,
                                          void **out_gbm_bo,
                                          VkImportMemoryFdInfoKHR *out_fd_info)
 {
@@ -269,7 +360,6 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *phys
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
    const uint32_t alloc_size = align(alloc_info->allocationSize, getpagesize());
-
    const AHardwareBuffer_Desc desc = {
       .width = alloc_size,
       .height = 1,
@@ -322,6 +412,7 @@ vkr_gbm_bo_destroy(ASSERTED void *gbm_bo)
 static inline VkResult
 vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *physical_dev,
                                          UNUSED const VkMemoryAllocateInfo *alloc_info,
+                                         UNUSED const struct vkr_image *ded_img,
                                          UNUSED void **out_gbm_bo,
                                          UNUSED VkImportMemoryFdInfoKHR *out_fd_info)
 {
@@ -381,11 +472,43 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
     */
    const uint32_t property_flags =
       physical_dev->memory_properties.memoryTypes[mem_type_index].propertyFlags;
+
+   /* Haven R8: resolve the dedicated image (if any). Handles are still vkr
+    * object pointers here — vn_replace runs inside create_and_add below. The
+    * 2D-AHB path keys off ded_img->wants_ahb (set at vkCreateImage). */
+   struct vkr_image *ded_img = NULL;
+   {
+      const VkBaseInStructure *ded = vkr_find_struct(
+         alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
+      if (ded)
+         ded_img = vkr_image_from_handle(
+            ((const VkMemoryDedicatedAllocateInfo *)ded)->image);
+   }
+
    uint32_t valid_fd_types = 0;
    int udmabuf_fd = -1;
    void *gbm_bo = NULL;
    VkExportMemoryAllocateInfo local_export_info;
-   if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
+   VkImportAndroidHardwareBufferInfoANDROID local_ahb_import; /* Haven R8 */
+   if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info &&
+       ded_img && ded_img->wants_ahb && physical_dev->ANDROID_external_memory_ahb) {
+      /* Haven R8 (Stage 2b): a swapchain colour image created AHB-external — back
+       * it with a 2D sampleable AHB the in-process compositor can sample, imported
+       * AHB-native (the dma_buf-fd path below can't bind a tiled image). */
+      if (export_info) { /* import + export can't coexist; strip guest export */
+         VkBaseInStructure *prev_of_export_info = vkr_find_prev_struct(
+            alloc_info, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
+         prev_of_export_info->pNext = export_info->pNext;
+         export_info = NULL;
+      }
+      args->ret =
+         vkr_ahb_import_2d_image(dev, ded_img, alloc_info, &gbm_bo, &local_ahb_import);
+      if (args->ret != VK_SUCCESS)
+         return;
+      local_ahb_import.pNext = alloc_info->pNext;
+      alloc_info->pNext = &local_ahb_import;
+      valid_fd_types = 1 << VIRGL_RESOURCE_FD_DMABUF;
+   } else if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
       /* An implementation can support dma_buf import along with opaque fd export/import.
        * If the client driver is using external memory and requesting dma_buf, without
        * dma_buf fd export support, we must use gbm bo import path instead of forcing
@@ -453,7 +576,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
                physical_dev, alloc_info, &udmabuf_fd, &local_import_info);
          } else {
             args->ret = vkr_gbm_get_fd_info_from_allocation_info(
-               physical_dev, alloc_info, &gbm_bo, &local_import_info);
+               physical_dev, alloc_info, ded_img, &gbm_bo, &local_import_info);
          }
          if (args->ret != VK_SUCCESS)
             return;
