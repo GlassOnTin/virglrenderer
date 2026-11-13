@@ -21,6 +21,7 @@ struct render_server {
 
    /* options */
    int client_fd;
+   const char *socket_path;
    const char *worker_seccomp_bpf;
    const char *worker_seccomp_minijail_policy;
    bool worker_seccomp_minijail_log;

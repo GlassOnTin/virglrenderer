@@ -5,7 +5,14 @@
 
 #include "proxy_server.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -100,15 +107,53 @@ proxy_server_fork(struct proxy_server *srv)
    return true;
 }
 
+static int
+proxy_server_connect_socket_path(const char *path)
+{
+   struct sockaddr_un un = { 0 };
+   if (strlen(path) >= sizeof(un.sun_path)) {
+      proxy_log("render server socket path too long: %s", path);
+      return -1;
+   }
+
+   int type = SOCK_SEQPACKET;
+#ifdef __APPLE__
+   type = SOCK_STREAM;
+#endif
+   const int fd = socket(AF_UNIX, type, 0);
+   if (fd < 0) {
+      proxy_log("failed to create render server socket: %s", strerror(errno));
+      return -1;
+   }
+   fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+   un.sun_family = AF_UNIX;
+   snprintf(un.sun_path, sizeof(un.sun_path), "%s", path);
+   if (connect(fd, (const struct sockaddr *)&un, sizeof(un)) < 0) {
+      proxy_log("failed to connect to render server socket %s: %s", path, strerror(errno));
+      close(fd);
+      return -1;
+   }
+
+   return fd;
+}
+
 static bool
 proxy_server_init_fd(struct proxy_server *srv)
 {
    /* the fd represents a connection to the server */
    srv->client_fd = proxy_renderer.cbs->get_server_fd(RENDER_SERVER_VERSION);
-   if (srv->client_fd < 0)
-      return false;
+   if (srv->client_fd >= 0)
+      return true;
 
-   return true;
+   const char *socket_path = getenv("VIRGL_RENDER_SERVER_SOCKET");
+   if (socket_path && socket_path[0] != '\0') {
+      srv->client_fd = proxy_server_connect_socket_path(socket_path);
+      if (srv->client_fd >= 0)
+         return true;
+   }
+
+   return false;
 }
 
 struct proxy_server *

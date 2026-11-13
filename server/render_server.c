@@ -6,8 +6,13 @@
 #include "render_server.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
 #include <poll.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "render_client.h"
@@ -106,6 +111,7 @@ render_server_parse_options(struct render_server *srv, int argc, char **argv)
 {
    enum {
       OPT_SOCKET_FD = 'a',
+      OPT_SOCKET_PATH,
       OPT_WORKER_SECCOMP_BPF,
       OPT_WORKER_SECCOMP_MINIJAIL_POLICY,
       OPT_WORKER_SECCOMP_MINIJAIL_LOG,
@@ -117,6 +123,7 @@ render_server_parse_options(struct render_server *srv, int argc, char **argv)
    };
    static const struct option options[] = {
       { "socket-fd", required_argument, NULL, OPT_SOCKET_FD },
+      { "socket-path", required_argument, NULL, OPT_SOCKET_PATH },
       { "worker-seccomp-bpf", required_argument, NULL, OPT_WORKER_SECCOMP_BPF },
       { "worker-seccomp-minijail-policy", required_argument, NULL,
         OPT_WORKER_SECCOMP_MINIJAIL_POLICY },
@@ -139,6 +146,9 @@ render_server_parse_options(struct render_server *srv, int argc, char **argv)
       switch (ret) {
       case OPT_SOCKET_FD:
          srv->client_fd = atoi(optarg);
+         break;
+      case OPT_SOCKET_PATH:
+         srv->socket_path = optarg;
          break;
       case OPT_WORKER_SECCOMP_BPF:
          srv->worker_seccomp_bpf = optarg;
@@ -174,13 +184,16 @@ render_server_parse_options(struct render_server *srv, int argc, char **argv)
       return false;
    }
 
-   if (srv->client_fd < 0 && srv->context_args->ctx_fd < 0) {
-      render_log("no socket fd specified");
+   const int mode_count = (srv->client_fd >= 0 ? 1 : 0) +
+                          (srv->context_args->ctx_fd >= 0 ? 1 : 0) +
+                          (srv->socket_path != NULL ? 1 : 0);
+   if (mode_count == 0) {
+      render_log("no socket fd or socket path specified");
       return false;
    }
 
-   if (srv->client_fd >= 0 && srv->context_args->ctx_fd >= 0) {
-      render_log("multiple socket fds specified");
+   if (mode_count > 1) {
+      render_log("multiple socket modes specified");
       goto fail;
    }
 
@@ -206,6 +219,79 @@ fail:
 }
 
 static bool
+render_server_accept_socket_path(struct render_server *srv)
+{
+   struct sockaddr_un un = { 0 };
+   if (strlen(srv->socket_path) >= sizeof(un.sun_path)) {
+      render_log("socket path too long: %s", srv->socket_path);
+      return false;
+   }
+
+   int type = SOCK_SEQPACKET;
+#ifdef __APPLE__
+   type = SOCK_STREAM;
+#endif
+   const int listen_fd = socket(AF_UNIX, type, 0);
+   if (listen_fd < 0) {
+      render_log("failed to create listen socket: %s", strerror(errno));
+      return false;
+   }
+   fcntl(listen_fd, F_SETFD, FD_CLOEXEC);
+
+   unlink(srv->socket_path);
+   un.sun_family = AF_UNIX;
+   snprintf(un.sun_path, sizeof(un.sun_path), "%s", srv->socket_path);
+
+   if (bind(listen_fd, (const struct sockaddr *)&un, sizeof(un)) < 0) {
+      render_log("failed to bind socket %s: %s", srv->socket_path, strerror(errno));
+      close(listen_fd);
+      return false;
+   }
+
+   if (listen(listen_fd, 16) < 0) {
+      render_log("failed to listen on socket %s: %s", srv->socket_path, strerror(errno));
+      close(listen_fd);
+      unlink(srv->socket_path);
+      return false;
+   }
+
+   /* Reap per-client session children automatically in the outer listener;
+    * create_sigchld_fd() restores SIG_DFL inside each forked session child. */
+   struct sigaction sa = { 0 };
+   sa.sa_handler = SIG_IGN;
+   sigaction(SIGCHLD, &sa, NULL);
+
+   while (true) {
+      const int client_fd = accept(listen_fd, NULL, NULL);
+      if (client_fd < 0) {
+         if (errno == EINTR || errno == EAGAIN)
+            continue;
+         render_log("failed to accept client connection: %s", strerror(errno));
+         close(listen_fd);
+         return false;
+      }
+      fcntl(client_fd, F_SETFD, FD_CLOEXEC);
+
+      const pid_t pid = fork();
+      if (pid < 0) {
+         render_log("failed to fork session process: %s", strerror(errno));
+         close(client_fd);
+         continue;
+      }
+
+      if (pid > 0) {
+         close(client_fd);
+         continue;
+      }
+
+      /* Session child: handle this single client connection. */
+      close(listen_fd);
+      srv->client_fd = client_fd;
+      return true;
+   }
+}
+
+static bool
 render_server_init(struct render_server *srv,
                    int argc,
                    char **argv,
@@ -227,6 +313,11 @@ render_server_init(struct render_server *srv,
       srv->context_args->valid = true;
       srv->state = RENDER_SERVER_STATE_SUBPROCESS;
       return true;
+   }
+
+   if (srv->socket_path != NULL) {
+      if (!render_server_accept_socket_path(srv))
+         return false;
    }
 
    enum render_worker_jail_seccomp_filter seccomp_filter =

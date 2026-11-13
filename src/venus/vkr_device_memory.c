@@ -489,6 +489,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
    int udmabuf_fd = -1;
    void *gbm_bo = NULL;
    VkExportMemoryAllocateInfo local_export_info;
+#ifdef __ANDROID__
    VkImportAndroidHardwareBufferInfoANDROID local_ahb_import; /* Haven R8 */
    if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info &&
        ded_img && ded_img->wants_ahb && physical_dev->ANDROID_external_memory_ahb) {
@@ -508,7 +509,9 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
       local_ahb_import.pNext = alloc_info->pNext;
       alloc_info->pNext = &local_ahb_import;
       valid_fd_types = 1 << VIRGL_RESOURCE_FD_DMABUF;
-   } else if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
+   } else
+#endif
+   if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
       /* An implementation can support dma_buf import along with opaque fd export/import.
        * If the client driver is using external memory and requesting dma_buf, without
        * dma_buf fd export support, we must use gbm bo import path instead of forcing
