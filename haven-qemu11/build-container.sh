@@ -8,7 +8,8 @@ apt-get update -qq
 apt-get install -y --no-install-recommends \
   build-essential git curl ca-certificates xz-utils zstd file binutils \
   meson ninja-build pkg-config \
-  python3 python3-venv python3-packaging python3-mako python3-yaml \
+  python3 python3-venv python3-pip python3-setuptools python3-wheel \
+  python3-packaging python3-mako python3-yaml \
   libepoxy-dev libdrm-dev libgbm-dev libegl-dev libgles-dev \
   libvulkan-dev libglib2.0-dev libpixman-1-dev libfdt-dev zlib1g-dev \
   libslirp-dev libusb-1.0-0-dev libusbredirparser-dev \
